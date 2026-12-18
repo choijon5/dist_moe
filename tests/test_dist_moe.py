@@ -415,6 +415,23 @@ def _blockscaled_tolerance(
 class DistMoeConfigTest(unittest.TestCase):
     """CPU validation tests for the public configuration surface."""
 
+    def test_context_rejects_unsupported_group_before_allocation(self) -> None:
+        """A divisible expert count still cannot split the routing grid across three ranks."""
+        config = dist_moe.Config(
+            num_experts=6,
+            top_k=2,
+            hidden_dim=256,
+            intermediate_dim=256,
+            max_num_local_input_tokens=8,
+            max_moe_layers_per_activation_slot=1,
+        )
+        with (
+            mock.patch.object(torch.cuda, "is_available", return_value=True),
+            mock.patch.object(dist, "get_world_size", return_value=3),
+            self.assertRaisesRegex(ValueError, "power of two"),
+        ):
+            dist_moe.create_context(group=mock.Mock(), config=config)
+
     def test_flattened_weights_preserve_each_projection_width(self) -> None:
         """Grouping preserves storage and rejects equal-size matrices with the wrong axes."""
         context = mock.Mock(hidden_dim=16)
