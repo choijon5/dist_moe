@@ -74,6 +74,19 @@ def _make_inputs(
     )
 
 
+def _worker_block_scaled(
+    enabled: bool, nvfp4: bool
+) -> dist_moe.BlockScaledConfig | None:
+    """Select the worker's prepared weight format and its public execution pipeline."""
+    if not enabled:
+        return None
+    if nvfp4:
+        return dist_moe.BlockScaledConfig(
+            format=dist_moe.BlockScaledFormat.NVFP4, pipeline="mega"
+        )
+    return dist_moe.BlockScaledConfig()
+
+
 @contextmanager
 def _observe_blockscaled_route(enabled: bool):
     """Record which short routing launch raised its synchronous CUDA error."""
@@ -119,6 +132,7 @@ def _run_mismatched_worker(
     block_scaled: bool = False,
     tokens: int | None = None,
     local_experts: int = 1,
+    nvfp4: bool = False,
 ) -> None:
     """Pass unequal physical T and require every routing kernel to trap."""
     local_rank = int(os.environ["LOCAL_RANK"])
@@ -137,10 +151,8 @@ def _run_mismatched_worker(
         num_experts=dist.get_world_size() * local_experts,
         max_moe_layers_per_activation_slot=1,
         num_activation_slots=0 if inference else 1,
-        block_scaled=(
-            dist_moe.BlockScaledConfig()
-            if block_scaled or (inference and not helion)
-            else None
+        block_scaled=_worker_block_scaled(
+            block_scaled or (inference and not helion), nvfp4
         ),
         inference=inference,
     )
@@ -161,6 +173,7 @@ def _run_mismatched_worker(
             w13_EFD,
             config.block_scaled,
             inference=True,
+            fuse_swiglu=nvfp4,
         )
         w2_weight = dist_moe.prepare_block_scaled_weight(
             w2_EDF,
@@ -222,6 +235,7 @@ def _run_capacity_overflow_worker(
     inference: bool,
     helion: bool = False,
     tokens: int | None = None,
+    nvfp4: bool = False,
 ) -> None:
     """Route every token to rank zero and require the earliest capacity trap.
 
@@ -247,7 +261,7 @@ def _run_capacity_overflow_worker(
         max_moe_layers_per_activation_slot=1,
         device_scratch_capacity_factor=0.5,
         num_activation_slots=0 if inference else 1,
-        block_scaled=dist_moe.BlockScaledConfig() if block_scaled else None,
+        block_scaled=_worker_block_scaled(block_scaled, nvfp4),
         inference=inference,
     )
     context = dist_moe.create_context(
@@ -272,6 +286,7 @@ def _run_capacity_overflow_worker(
             w13_EFD,
             config.block_scaled,
             inference=True,
+            fuse_swiglu=nvfp4,
         )
         w2_weight = dist_moe.prepare_block_scaled_weight(
             w2_EDF,
@@ -416,16 +431,17 @@ def test_helion_training_bounded_routing_errors(mismatch: bool) -> None:
 @pytest.mark.gpus_needed_2
 @pytest.mark.gb10x
 @pytest.mark.parametrize(
-    ("tokens", "inference", "required", "available", "short_route"),
+    ("tokens", "inference", "required", "available", "nvfp4", "short_route"),
     (
-        (256, True, 640, 256, "direct"),
-        (256, False, 640, 256, "preflight"),
-        (1024, True, 2176, 640, None),
-        (1024, False, 2176, 640, None),
+        (256, True, 640, 256, False, "direct"),
+        (256, False, 640, 256, False, "preflight"),
+        (1024, True, 2176, 640, False, None),
+        (1024, False, 2176, 640, False, None),
+        pytest.param(256, True, 640, 256, True, "direct", id="nvfp4-short"),
     ),
 )
 def test_helion_blockscaled_padded_receive_diagnostic(
-    tokens, inference, required, available, short_route
+    tokens, inference, required, available, nvfp4, short_route
 ):
     """Check padded receive counts and identify the failing short route or preflight."""
     status, output = _helion_routing_worker(
@@ -433,6 +449,7 @@ def test_helion_blockscaled_padded_receive_diagnostic(
         "--capacity-overflow",
         "--tokens",
         str(tokens),
+        *(["--nvfp4"] if nvfp4 else []),
         *(["--overflow-inference"] if inference else []),
     )
     assert ("EXPECTED_BLOCKSCALED_DIRECT_ROUTE_TRAP" in output) == (
@@ -449,24 +466,29 @@ def test_helion_blockscaled_padded_receive_diagnostic(
         f"total_scratch_capacity_rows: {available}",
     ):
         assert message in output, output
+    if nvfp4 and short_route == "direct":
+        # Only rank zero overflows. The metadata CTA reports once for all
+        # of its data CTAs.
+        assert output.count(f"required_receive_rows: {required}") == 1, output
 
 
 @pytest.mark.gpus_needed_2
 @pytest.mark.gb10x
 @pytest.mark.parametrize(
-    ("tokens", "experts", "private_snapshot", "direct"),
+    ("tokens", "experts", "private_snapshot", "nvfp4", "direct"),
     (
-        (16, 2, False, True),
-        (16, 8, False, False),
-        (1024, 2, True, False),
+        (16, 2, False, False, True),
+        (16, 8, False, False, False),
+        (1024, 2, True, False, False),
+        pytest.param(16, 2, False, True, True, id="nvfp4-short"),
     ),
 )
 def test_helion_blockscaled_headers_precede_placement(
-    tokens: int, experts: int, private_snapshot: bool, direct: bool
+    tokens: int, experts: int, private_snapshot: bool, nvfp4: bool, direct: bool
 ) -> None:
     """Require mismatched ranks to trap on either capacity class.
 
-    Separate placement must stay unlaunched. For the direct-wire route,
+    Separate placement must stay unlaunched. For either direct-wire format,
     its marker attributes the synchronous trap to the checked CTA.
     """
     status, output = _helion_routing_worker(
@@ -476,6 +498,7 @@ def test_helion_blockscaled_headers_precede_placement(
         str(tokens),
         "--local-experts",
         str(experts),
+        *(["--nvfp4"] if nvfp4 else []),
     )
     expected_direct_errors = 2 if direct else 0
     assert (
@@ -594,6 +617,7 @@ if __name__ == "__main__":
     mode.add_argument("--capacity-overflow", action="store_true")
     mode.add_argument("--invalid-id", type=int)
     parser.add_argument("--helion", action="store_true")
+    parser.add_argument("--nvfp4", action="store_true")
     parser.add_argument("--block-scaled", action="store_true")
     parser.add_argument("--tokens", type=int)
     parser.add_argument("--local-experts", type=int, default=1)
@@ -609,12 +633,14 @@ if __name__ == "__main__":
             block_scaled=args.block_scaled,
             inference=args.overflow_inference,
             helion=args.helion,
+            nvfp4=args.nvfp4,
             tokens=args.tokens,
         )
     else:
         _run_mismatched_worker(
             inference=args.inference,
             helion=args.helion,
+            nvfp4=args.nvfp4,
             block_scaled=args.block_scaled,
             tokens=args.tokens,
             local_experts=args.local_experts,
