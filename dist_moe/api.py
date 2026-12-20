@@ -1749,13 +1749,13 @@ def create_context(  # noqa: C901
     return context
 
 
-def _validate_routing_shape(
+def _validate_routing_inputs(
     x_TD: torch.Tensor,
     topk_expert_ids_TK: torch.Tensor,
     topk_scores_TK: torch.Tensor,
     context: Context,
 ) -> None:
-    """Validate one bounded physical token and routing shape.
+    """Validate the physical token and routing tensors for every weight layout.
 
     Args:
         x_TD: Local input tokens.
@@ -1764,8 +1764,21 @@ def _validate_routing_shape(
         context: Pre-allocated execution context.
 
     Raises:
-        ValueError: If any physical shape exceeds the context contract.
+        ValueError: If the shapes, devices or strides do not match the context.
+        TypeError: If token, expert ID or score dtypes are unsupported.
     """
+    if x_TD.dtype != torch.bfloat16:
+        raise TypeError("x_TD must use torch.bfloat16")
+    if topk_expert_ids_TK.dtype not in (torch.int32, torch.int64):
+        raise TypeError("topk_expert_ids_TK must use torch.int32 or torch.int64")
+    if topk_scores_TK.dtype not in (torch.bfloat16, torch.float32):
+        raise TypeError("topk_scores_TK must use torch.bfloat16 or torch.float32")
+    tensors = (x_TD, topk_expert_ids_TK, topk_scores_TK)
+    device = context.buffers.routing.buffer_ptrs_tensor.device
+    if any(t.device != device for t in tensors):
+        raise ValueError("all operation tensors must reside on the same CUDA device")
+    if any(not t.is_contiguous() for t in tensors):
+        raise ValueError("all operation tensors must be contiguous")
     if x_TD.ndim != 2 or x_TD.shape[1] != context.hidden_dim:
         raise ValueError(
             f"x_TD must have shape [T, {context.hidden_dim}], got {tuple(x_TD.shape)}"
@@ -1786,56 +1799,6 @@ def _validate_routing_shape(
         raise ValueError(
             f"topk_expert_ids_TK and topk_scores_TK must have shape {expected_routing_shape}"
         )
-
-
-def _validate_inputs(  # noqa: C901
-    x_TD: torch.Tensor,
-    topk_expert_ids_TK: torch.Tensor,
-    topk_scores_TK: torch.Tensor,
-    w13_EFD: torch.Tensor,
-    w2_EDF: torch.Tensor,
-    context: Context,
-    *,
-    allow_compact_weights: bool = False,
-) -> None:
-    """Validate the operation contract before launching kernels.
-
-    Args:
-        x_TD: Local input tokens.
-        topk_expert_ids_TK: Precomputed global expert IDs.
-        topk_scores_TK: Precomputed expert weights.
-        w13_EFD: Local fused gate/up-projection weights.
-        w2_EDF: Local down-projection weights.
-        context: Pre-allocated execution context.
-        allow_compact_weights: Whether prepared operands make source-weight
-            dtype irrelevant to compute.
-
-    Raises:
-        ValueError: If tensor shapes, devices, or layouts are invalid.
-        TypeError: If activation or weight dtypes are not BF16.
-    """
-    if x_TD.dtype != torch.bfloat16:
-        raise TypeError("x_TD must use torch.bfloat16")
-    if not allow_compact_weights and (
-        w13_EFD.dtype != torch.bfloat16 or w2_EDF.dtype != torch.bfloat16
-    ):
-        raise TypeError("w13_EFD and w2_EDF compute weights must use torch.bfloat16")
-    if topk_expert_ids_TK.dtype not in (torch.int32, torch.int64):
-        raise TypeError("topk_expert_ids_TK must use torch.int32 or torch.int64")
-    if topk_scores_TK.dtype not in (torch.bfloat16, torch.float32):
-        raise TypeError("topk_scores_TK must use torch.bfloat16 or torch.float32")
-    _validate_routing_shape(
-        x_TD,
-        topk_expert_ids_TK,
-        topk_scores_TK,
-        context,
-    )
-    _validate_weight_dimensions(w13_EFD, w2_EDF, context)
-    tensors = (x_TD, topk_expert_ids_TK, topk_scores_TK, w13_EFD, w2_EDF)
-    if any(t.device != x_TD.device for t in tensors):
-        raise ValueError("all operation tensors must reside on the same CUDA device")
-    if any(not t.is_contiguous() for t in tensors):
-        raise ValueError("all operation tensors must be contiguous")
 
 
 def _ep_barrier(
@@ -1925,9 +1888,8 @@ class _Bf16Autograd(torch.autograd.Function):
             w13_EFD = options.weights_preprocess_fn(w13_source)
             w2_EDF = options.weights_preprocess_fn(w2_source)
         w13_EFD, w2_EDF = _reshape_weights(w13_EFD, w2_EDF, context)
-        _validate_inputs(
-            x_TD, topk_expert_ids_TK, topk_scores_TK, w13_EFD, w2_EDF, context
-        )
+        _validate_routing_inputs(x_TD, topk_expert_ids_TK, topk_scores_TK, context)
+        _validate_compute_weights(w13_EFD, w2_EDF, context, x_TD.device)
         if options.weights_preprocess_fn is not None:
             ctx.compact_wgrad_sources = _compact_wgrad_sources(
                 w13_source,
@@ -4076,7 +4038,7 @@ def routed_experts(  # noqa: C901
             )
         if context.config.block_scaled is not None:
             raise ValueError("SwiGLU clip statistics are supported only by BF16")
-    _validate_routing_shape(
+    _validate_routing_inputs(
         x_TD,
         topk_expert_ids_TK,
         topk_scores_TK,
@@ -4145,11 +4107,14 @@ def routed_experts(  # noqa: C901
             )
         assert isinstance(w13_weight, PreparedWeight)
         assert isinstance(w2_weight, PreparedWeight)
+        w13_weight._validate_device(x_TD.device)
+        w2_weight._validate_device(x_TD.device)
         w13_EFD, w2_EDF = _reshape_weights(
             w13_weight.source,
             w2_weight.source,
             context,
         )
+        _validate_weight_dimensions(w13_EFD, w2_EDF, context)
         logical_w13_weight = logical_w2_weight = None
     else:
         assert isinstance(w13_weight, torch.Tensor)
@@ -4160,14 +4125,7 @@ def routed_experts(  # noqa: C901
         else:
             w13_EFD, w2_EDF = w13_weight, w2_weight
     if options.weights_preprocess_fn is None and not prepared:
-        _validate_inputs(
-            x_TD,
-            topk_expert_ids_TK,
-            topk_scores_TK,
-            w13_EFD,
-            w2_EDF,
-            context,
-        )
+        _validate_compute_weights(w13_EFD, w2_EDF, context, x_TD.device)
     postprocess = options.experts_output_postprocess
     rmsnorm_weight_D = (
         postprocess.weight if isinstance(postprocess, RMSNormPostprocess) else None

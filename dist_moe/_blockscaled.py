@@ -3150,11 +3150,29 @@ def _prepare_blockscaled_weight(  # noqa: C901 -- preparation modes share one ow
             raise ValueError("out must contain MXFP8 DGRAD operands")
         if out.source.shape != weight.shape or out.source.dtype != weight.dtype:
             raise ValueError("out source shape and dtype must match weight")
+        out._validate_device(weight.device)
         with torch.no_grad():
             qdata, fprop_scale, dgrad_scale = _prepare_mxfp8_weight_op(weight)
-            out.fprop_data.copy_(qdata)
-            out.fprop_scale.copy_(fprop_scale)
-            out.dgrad_scale.copy_(dgrad_scale)
+            copies = (
+                (out.fprop_data, qdata),
+                (out.fprop_scale, fprop_scale),
+                (out.dgrad_scale, dgrad_scale),
+            )
+            if (
+                out.dgrad_data is not out.fprop_data
+                or torch._C._overlaps(out.fprop_data, out.fprop_scale)
+                or torch._C._overlaps(out.fprop_data, out.dgrad_scale)
+                or torch._C._overlaps(out.fprop_scale, out.dgrad_scale)
+                or any(
+                    dst.shape != src.shape
+                    or dst.dtype != src.dtype
+                    or not dst.is_contiguous()
+                    for dst, src in copies
+                )
+            ):
+                raise ValueError("out must match the prepared MXFP8 training layout")
+            for dst, src in copies:
+                dst.copy_(src)
         return out._with_source(weight)
     if kernel_format == BlockScaledFormat.NVFP4:
         if weight.ndim != 3:
@@ -4582,30 +4600,12 @@ def _run_blockscaled(  # noqa: C901 -- validate and dispatch one public executio
 
         materializer = materialize
 
-    def prepared_tensors(
-        weight: PreparedWeight | None,
-    ) -> tuple[torch.Tensor | None, ...]:
-        """Flatten one optional public prepared-weight object.
-
-        Args:
-            weight: Optional prepared grouped weight.
-
-        Returns:
-            Six optional kernel operands: FPROP data/scales, optional DGRAD
-            data/scales, and optional global scale/inverse.
-        """
+    prepared: list[torch.Tensor | None] = []
+    for weight in (prepared_w13, prepared_w2):
         if weight is None:
-            return (None, None, None, None, None, None)
-        return (
-            weight.fprop_data,
-            weight.fprop_scale,
-            weight.dgrad_data,
-            weight.dgrad_scale,
-            weight.global_scale,
-            weight.global_scale_inv,
-        )
-
-    prepared = [*prepared_tensors(prepared_w13), *prepared_tensors(prepared_w2)]
+            prepared.extend([None] * _PREPARED_WEIGHT_OPERAND_COUNT)
+        else:
+            prepared.extend(weight._operands())
     tracing = torch.compiler.is_compiling() or _get_current_dispatch_mode() is not None
     if not options.requires_eager:
         rmsnorm_args = _registered_rmsnorm_args(options.experts_output_postprocess)

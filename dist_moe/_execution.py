@@ -273,10 +273,10 @@ class PreparedWeight:
             E4M3 values; NVFP4 stores two packed E2M1 values per byte.
         fprop_scale: Contiguous CUDA scale storage in the blocked layout
             consumed directly by the FPROP kernel.
-        dgrad_data: Contiguous transposed MXFP8 E4M3 DGRAD qdata. It is required
-            for MXFP8 training and absent for inference-only NVFP4.
-        dgrad_scale: Contiguous blocked DGRAD scales with the orientation
-            matching ``dgrad_data``; absent for NVFP4.
+        dgrad_data: The same E4M3 qdata object as ``fprop_data`` for MXFP8
+            training. Absent for inference.
+        dgrad_scale: Separate contiguous blocked scales for the MXFP8
+            DGRAD orientation. Absent for inference.
         global_scale: Optional per-expert FP32 global scale required by NVFP4.
         global_scale_inv: Optional precomputed reciprocal of ``global_scale``.
             Fused NVFP4 inference consumes this directly so CUDA graph replay
@@ -349,6 +349,25 @@ class PreparedWeight:
             object.__setattr__(prepared, name, value)
         return prepared
 
+    def _operands(self) -> tuple[torch.Tensor | None, ...]:
+        """Return the kernel operands in dispatcher order, excluding the logical source."""
+        return (
+            self.fprop_data,
+            self.fprop_scale,
+            self.dgrad_data,
+            self.dgrad_scale,
+            self.global_scale,
+            self.global_scale_inv,
+        )
+
+    def _validate_device(self, device: torch.device) -> None:
+        """Reject a foreign data or scale buffer before publishing or refilling weights."""
+        for operand in self._operands():
+            if operand is not None and operand.device != device:
+                raise ValueError(
+                    f"prepared weight operands must be on {device}, got {operand.device}"
+                )
+
     def storage_tensors(self) -> tuple[torch.Tensor, ...]:
         """Return one representative tensor per owned quantized storage.
 
@@ -360,17 +379,9 @@ class PreparedWeight:
         Returns:
             Unique data, scale, and global-scale storage representatives.
         """
-        tensors = (
-            self.fprop_data,
-            self.fprop_scale,
-            self.dgrad_data,
-            self.dgrad_scale,
-            self.global_scale,
-            self.global_scale_inv,
-        )
         unique_tensors: list[torch.Tensor] = []
         unique_storages: list[torch.UntypedStorage] = []
-        for tensor in tensors:
+        for tensor in self._operands():
             if tensor is None:
                 continue
             storage = tensor.untyped_storage()

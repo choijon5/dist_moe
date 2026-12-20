@@ -420,6 +420,74 @@ class DistMoeConfigTest(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "flattened W2"):
                 api_impl._reshape_weights(w13, w2.view(64, 4), context)
 
+    def test_weight_preflight_checks_the_original_layout(self) -> None:
+        """Reject reordering views before flattening or in-place accumulation."""
+        ctx = mock.Mock(hidden_dim=256, top_k=2, max_num_local_input_tokens=2)
+        ctx.config.num_experts = 2
+        ctx.config.intermediate_dim = 256
+        policy = ctx.config.block_scaled = dist_moe.BlockScaledConfig()
+        with (
+            FakeTensorMode(),
+            mock.patch.object(dist, "get_world_size", return_value=1),
+        ):
+            x_TD = torch.empty(2, 256, dtype=torch.bfloat16, device="cuda:0")
+            ids_TK = torch.empty(2, 2, dtype=torch.int64, device=x_TD.device)
+            scores_TK = torch.empty(2, 2, device=x_TD.device)
+            ctx.buffers.routing.buffer_ptrs_tensor = ids_TK
+            w13_EFD = x_TD.new_empty((2, 512, 256))
+            w2_EDF = x_TD.new_empty((2, 256, 256))
+            prepared = dist_moe.prepare_block_scaled_weight(w2_EDF, policy)
+            with self.assertRaisesRegex(ValueError, "output dimension must be twice"):
+                dist_moe.routed_experts(
+                    x_TD, ids_TK, scores_TK, prepared, prepared, ctx
+                )
+            with self.assertRaisesRegex(ValueError, "same CUDA device"):
+                dist_moe.routed_experts(
+                    x_TD.to("cuda:1"),
+                    ids_TK.to("cuda:1"),
+                    scores_TK.to("cuda:1"),
+                    prepared,
+                    prepared,
+                    ctx,
+                )
+            ctx.config.block_scaled = None
+            ctx.config.inference = False
+            w2_EDF.requires_grad_()
+            w13_EF2D = w13_EFD.view(2, 256, 2, 256)
+            with self.assertRaisesRegex(ValueError, "gate-axis w13 must be contiguous"):
+                dist_moe.routed_experts(
+                    x_TD, ids_TK, scores_TK, w13_EF2D.transpose(1, 2), w2_EDF, ctx
+                )
+            materialize = mock.Mock(
+                side_effect=AssertionError("unexpected weight hook")
+            )
+            options = dist_moe.ExecutionOptions(
+                weights_preprocess_fn=materialize, inplace_wgrad_accum=True
+            )
+            with self.assertRaisesRegex(ValueError, "contiguous source weights"):
+                dist_moe.routed_experts(
+                    x_TD,
+                    ids_TK,
+                    scores_TK,
+                    w13_EFD,
+                    w2_EDF.transpose(1, 2),
+                    ctx,
+                    options=options,
+                )
+            with self.assertRaisesRegex(
+                ValueError, "operation tensors must be contiguous"
+            ):
+                dist_moe.routed_experts(
+                    x_TD.T.contiguous().T,
+                    ids_TK,
+                    scores_TK,
+                    w13_EFD,
+                    w2_EDF,
+                    ctx,
+                    options=options,
+                )
+            materialize.assert_not_called()
+
     def test_situ_glu_defaults_match_public_fields(self) -> None:
         """Gate and up defaults match the public SiTU-GLU configuration fields."""
         self.assertEqual(SITU_GLU_GATE_BETA_DEFAULT, 4.0)
@@ -2898,6 +2966,51 @@ class DistMoeKernelTest(unittest.TestCase):
                 torch.equal(actual.view(torch.uint8), expected.view(torch.uint8))
             )
 
+    def test_weight_refill_rejects_foreign_scale_before_writing(self) -> None:
+        """A foreign scale must fail before refill changes any quantized data."""
+        weight_ENK = torch.randn(2, 128, 128, device="cuda", dtype=torch.bfloat16)
+        config = dist_moe.BlockScaledConfig()
+        prepared = dist_moe.prepare_block_scaled_weight(weight_ENK, config)
+        bad = type(prepared)._create(
+            source=weight_ENK,
+            format=prepared.format,
+            fprop_data=prepared.fprop_data,
+            fprop_scale=prepared.fprop_scale.cpu(),
+            dgrad_data=prepared.dgrad_data,
+            dgrad_scale=prepared.dgrad_scale,
+        )
+        assert prepared.dgrad_scale is not None
+        data = prepared.fprop_data.view(torch.uint8)
+        scale = prepared.dgrad_scale.view(torch.uint8)
+        before_data, before_scale = data.clone(), scale.clone()
+        with self.assertRaisesRegex(ValueError, "prepared weight operands"):
+            dist_moe.prepare_block_scaled_weight(-2 * weight_ENK, config, out=bad)
+        self.assertTrue(torch.equal(before_data, data))
+        self.assertTrue(torch.equal(before_scale, scale))
+
+        prepared.fprop_scale.t_()
+        with self.assertRaisesRegex(ValueError, "MXFP8 training layout"):
+            dist_moe.prepare_block_scaled_weight(-2 * weight_ENK, config, out=prepared)
+        self.assertTrue(torch.equal(before_data, data))
+        self.assertTrue(torch.equal(before_scale, scale))
+
+        prepared.fprop_scale.t_()
+        prepared.dgrad_scale.set_(prepared.fprop_scale)
+        with self.assertRaisesRegex(ValueError, "MXFP8 training layout"):
+            dist_moe.prepare_block_scaled_weight(-2 * weight_ENK, config, out=prepared)
+        self.assertTrue(torch.equal(before_data, data))
+
+        # Keep both scales disjoint from each other but put one in qdata.
+        other = dist_moe.prepare_block_scaled_weight(weight_ENK, config)
+        snapshot = other.fprop_data.view(torch.uint8).clone()
+        misplaced = other.fprop_scale
+        misplaced.set_(
+            other.fprop_data.untyped_storage(), 0, misplaced.shape, misplaced.stride()
+        )
+        with self.assertRaisesRegex(ValueError, "MXFP8 training layout"):
+            dist_moe.prepare_block_scaled_weight(-2 * weight_ENK, config, out=other)
+        self.assertTrue(torch.equal(snapshot, other.fprop_data.view(torch.uint8)))
+
     def test_mxfp8_inference_32x32_preserves_training_weights(self) -> None:
         """Keep canonical training quantization, including interleaved scale rows.
 
@@ -3454,7 +3567,7 @@ class DistMoeKernelTest(unittest.TestCase):
                     dist_moe.routed_experts(*tensors, w13, w2, context)
 
     def test_prepared_weights_accept_bounded_token_shape(self) -> None:
-        """Prepared MXFP8 inference accepts a call below context capacity."""
+        """Prepared MXFP8 accepts bounded BF16 inputs and rejects invalid wire dtypes."""
         policy = dist_moe.BlockScaledConfig()
         context, case_a, _, w13_EFD, w2_EDF = self._create_case(
             inference=True,
@@ -3485,6 +3598,33 @@ class DistMoeKernelTest(unittest.TestCase):
                 options=dist_moe.ExecutionOptions(validate_expert_ids=True),
             )
         self.assertEqual(actual_TD.shape, short_x_TD.shape)
+        for x_TD, ids_TK, scores_TK, error in (
+            (short_x_TD.half(), short_expert_ids_TK, short_scores_TK, "x_TD"),
+            (short_x_TD, short_expert_ids_TK.float(), short_scores_TK, "expert_ids"),
+            (short_x_TD, short_expert_ids_TK, short_scores_TK.half(), "scores"),
+        ):
+            with self.subTest(error=error), self.assertRaisesRegex(TypeError, error):
+                dist_moe.routed_experts(
+                    x_TD, ids_TK, scores_TK, prepared_w13, prepared_w2, context
+                )
+        with self.assertRaisesRegex(ValueError, "same CUDA device"):
+            dist_moe.routed_experts(
+                short_x_TD,
+                short_expert_ids_TK.cpu(),
+                short_scores_TK,
+                prepared_w13,
+                prepared_w2,
+                context,
+            )
+        with self.assertRaisesRegex(ValueError, "contiguous"):
+            dist_moe.routed_experts(
+                short_x_TD,
+                short_expert_ids_TK,
+                short_scores_TK.T.contiguous().T,
+                prepared_w13,
+                prepared_w2,
+                context,
+            )
 
     def test_bf16_forward_only_allows_reordered_hook_sources(self) -> None:
         """Match forward output exactly when in-place accumulation is inactive."""
