@@ -296,6 +296,7 @@ class BlockScaledConfig:
         }
         if self.format not in supported:
             raise ValueError(f"unsupported DistMoE block-scaled format {self.format}")
+        object.__setattr__(self, "format", BlockScaledFormat(self.format))
         if self.fast_math and self.format is BlockScaledFormat.NVFP4:
             raise ValueError("fast_math is supported only by the MXFP8 fused path")
         if self.pipeline not in ("staged", "mega"):
@@ -407,10 +408,12 @@ class Config:
             the parameter dtype. Ordinary functional WGRAD falls back to the
             compute-weight dtype.
         backend: Expert kernel implementation. The default is native. The
-            optional Helion backend supports BF16 training and inference with row-major
-            weights on SM100/SM103, with hidden width divisible by 256 and
-            intermediate width divisible by 128. It requires device-resident scratch and uses its own GEMM
-            scheduling. Clip statistics are supported only in training.
+            optional Helion backend supports BF16 training and inference on
+            SM100/SM103, and MXFP8 training and inference on SM103. It uses
+            device-resident scratch and its own GEMM scheduling. Both precisions
+            require hidden width divisible by 256 and intermediate width divisible
+            by 128. BF16 uses row-major weights and supports training clip statistics.
+            See the README for block-scaled weight layouts.
             With Helion 1.6.4 use native for clamped SwiGLU with NaN inputs.
         inference: Whether the context is permanently specialized for
             inference routing, layouts, formats, and scratch-only planning.
@@ -452,9 +455,16 @@ class Config:
             raise ValueError(f"unknown expert backend: {self.backend!r}")
         if self.backend == "helion":
             if self.block_scaled is not None:
-                raise ValueError(
-                    "the Helion backend currently supports BF16 expert weights"
-                )
+                if self.block_scaled.format is not BlockScaledFormat.MXFP8_E4M3:
+                    raise ValueError("Helion block-scaled execution supports MXFP8")
+                if self.block_scaled.kernel_config is not None:
+                    raise ValueError(
+                        "native block-scaled kernel tuning requires backend='native'"
+                    )
+                if self.block_scaled.fast_math:
+                    raise ValueError(
+                        "Helion MXFP8 uses the precise SwiGLU gate and requires fast_math=False"
+                    )
             if self.hidden_dim % 256 or self.intermediate_dim % 128:
                 raise ValueError(
                     "Helion grouped projections require hidden_dim divisible by 256 "
@@ -1053,7 +1063,8 @@ def plan_memory(  # noqa: C901 -- resolve one coherent activation/scratch alloca
         if copy_rows:
             inference_operand_bytes = copy_rows * row_bytes
     elif (
-        config.inference
+        config.backend == "native"
+        and config.inference
         and config.block_scaled is not None
         and config.block_scaled.pipeline == "mega"
         and config.vmm is None
@@ -1305,6 +1316,8 @@ class Context:
         _context_id: Process-local custom-operation identifier.
         _helion_activation_address_1: Stable device pointer to BF16 activation
             storage for the Helion gate or bounded peer copy.
+        _helion_factors: Optional context-owned activation tables used by Helion.
+        _helion_wgrad_stream: Stream for independent functional MXFP8 weight gradients.
         _vmm_pool: Private PyTorch memory pool owning a VMM allocation.
         _closed: Whether this context has been closed.
         _vmm_teardown_device: Device whose failed VMM teardown remains retryable.
@@ -1320,6 +1333,8 @@ class Context:
     _vmm_pool: Any | None = None
     _closed: bool = False
     _vmm_teardown_device: int | None = None
+    _helion_factors: tuple[torch.Tensor, ...] | None = None
+    _helion_wgrad_stream: torch.cuda.Stream | None = None
 
     def __init__(self) -> None:
         """Reject construction outside :func:`create_context`.
@@ -1733,13 +1748,33 @@ def create_context(  # noqa: C901
             f"world_size={world_size}"
         )
     device = _resolve_cuda_device(device)
+    helion_factors = None
     if config.backend == "helion":
-        from ._helion.bf16 import validate_device
+        if config.block_scaled is None:
+            from ._helion.bf16 import validate_device
 
-        validate_device(device)
+            validate_device(device)
+        else:
+            from ._helion.blockscaled import validate
+
+            validate(config, world_size, device)
     plan = plan_memory(config, world_size, device=device)
     if emulate_peer_buffers is None:
         emulate_peer_buffers = is_fake_process_group(group)
+    if (
+        config.backend == "helion"
+        and config.block_scaled is not None
+        and config.block_scaled.format == BlockScaledFormat.MXFP8_E4M3
+    ):
+        from ._helion.mxfp8 import prepare_factors
+
+        helion_factors = prepare_factors(
+            config,
+            device,
+            world_size,
+            plan.total_scratch_capacity_rows,
+            real_peers=not emulate_peer_buffers and not is_fake_process_group(group),
+        )
     logger.info("%s", plan.explain())
     assert emulate_peer_buffers is not None
     uses_vmm = plan.uses_host_scratch
@@ -1848,6 +1883,13 @@ def create_context(  # noqa: C901
             context_id=context_id,
             vmm_pool=vmm_pool,
         )
+        context._helion_factors = helion_factors
+        if (
+            config.backend == "helion"
+            and config.block_scaled is not None
+            and not config.inference
+        ):
+            context._helion_wgrad_stream = torch.cuda.Stream(device=device)
         _register_context(context_id, context)
     return context
 
@@ -4738,9 +4780,9 @@ def prepare_block_scaled_weight(
         fuse_swiglu: Prepare W13 for fused inference SwiGLU by interleaving
             quantized gate/up rows and their scales in groups of eight.
             Requires ``inference=True``, ``config.pipeline="mega"`` and W13
-            shape ``[E, 2F, D]``. Do not enable this for W2. The logical source
-            weight remains unchanged; the result cannot be used for training
-            backward or the staged pipeline.
+            shape ``[E, 2F, D]``. Prepare only W13 in this layout. Native
+            executes the prepared operand with Mega inference. Helion accepts
+            it in both Mega and staged inference.
         weight_block_size: Optional MXFP8 inference quantization grain:
             ``"1x32"`` shares a scale across 32 columns of one row;
             ``"32x32"`` shares a scale across a canonical 32x32 weight tile,

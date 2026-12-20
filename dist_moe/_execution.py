@@ -140,18 +140,21 @@ class ExecutionOptions:
             copy into this tensor; inference passes it to its mutable op.
             Callers own aggregation.
         swiglu_clip_limit: Finite threshold used for strict clip comparisons.
-        wgrad_destination_fn: Eager-only hook invoked before each WGRAD kernel.
-            It receives the projection name, grouped output shape, dtype, and
-            device. It returns a contiguous tensor with that exact shape,
-            dtype, and device plus whether the kernel should overwrite or
-            accumulate into its existing contents. Native BF16 destinations
-            must be 128-byte aligned. The callback owns and
-            exposes that mutated destination, so WGRAD is not returned to
-            autograd.
+        wgrad_destination_fn: Eager-only hook called with ``"w13"`` and then
+            ``"w2"`` before either weight gradient is written. Each call also
+            receives the grouped output shape, dtype, and device and returns
+            ``(destination, accumulate)``. ``False`` overwrites the supplied
+            contiguous tensor and ``True`` adds to it. Its shape, dtype, device
+            and base alignment must satisfy the selected kernel. Native BF16
+            destinations require 128-byte alignment.
+            The caller owns both destinations and must keep their written ranges
+            disjoint from each other and from operands still needed by backward.
+            The caller exposes the finished weight gradients through these tensors,
+            and autograd receives ``None`` for them.
         validate_expert_ids: Whether routing publication checks every expert ID
-            is in ``[-1, num_experts)`` before routing. Every routing
-            publication, training and inference, folds the check into the
-            fused publisher. Violations device-trap.
+            is in ``[-1, num_experts)`` before routing. Helion block-scaled
+            inference checks IDs separately before publication. Other
+            paths check them in the publisher. Invalid IDs trap on device.
         zero_out_padded_callback_inputs: Whether invalid route rows are zeroed
             before Python postprocess and observer callbacks. This is required
             when callbacks coexist with ``-1`` routes unless the caller
