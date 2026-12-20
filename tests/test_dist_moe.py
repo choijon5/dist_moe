@@ -3666,6 +3666,38 @@ class DistMoeKernelTest(unittest.TestCase):
                 )
                 torch.testing.assert_close(actual, expected, rtol=0, atol=0)
 
+    def test_bf16_rejects_misaligned_gradient_destinations(self) -> None:
+        """An invalid destination must leave both previous gradients unchanged."""
+        _init_single_rank_nccl()
+        for inplace in (False, True):
+            for invalid in ("w13", "w2"):
+                with self.subTest(inplace=inplace, invalid=invalid):
+                    context, inputs, _, up, down = self._create_case(inference=False)
+                    up.requires_grad_()
+                    down.requires_grad_()
+                    targets = {}
+                    for name, weight in (("w13", up), ("w2", down)):
+                        offset = int(name == invalid)
+                        storage = weight.new_full((weight.numel() + offset,), 7.0)
+                        targets[name] = storage[offset:].view_as(weight)
+                    if inplace:
+                        up.grad, down.grad = targets["w13"], targets["w2"]
+                        options = dist_moe.ExecutionOptions(inplace_wgrad_accum=True)
+                    else:
+                        options = dist_moe.ExecutionOptions(
+                            wgrad_destination_fn=lambda name, *args, targets=targets: (
+                                targets[name],
+                                False,
+                            )
+                        )
+                    output = dist_moe.routed_experts(
+                        *inputs, up, down, context, options=options
+                    )
+                    with self.assertRaisesRegex(RuntimeError, "128-byte alignment"):
+                        output.sum().backward()
+                    for value in targets.values():
+                        self.assertTrue(value.eq(7.0).all().item())
+
     def test_bf16_backward_checks_rematerialized_weights(self) -> None:
         """Reject FP32 weights returned when the BF16 hook runs again in backward."""
         context, inputs, _, w13_EFD, w2_EDF = self._create_case(inference=False)

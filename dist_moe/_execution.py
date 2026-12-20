@@ -100,7 +100,8 @@ class ExecutionOptions:
     Args:
         inplace_wgrad_accum: Fuse serialized WGRAD contributions into the
             standard ``parameter.grad`` buffer. The registered backward
-            operation receives that local buffer explicitly.
+            operation receives that local buffer explicitly. The native BF16
+            WGRAD kernel requires 128-byte-aligned destination buffers.
         wgrad_parameter_owners: Optional outer parameters that own W13 and W2
             gradients when the compute tensors are local views. Execution
             retains only weak references to these parameters.
@@ -143,7 +144,8 @@ class ExecutionOptions:
             It receives the projection name, grouped output shape, dtype, and
             device. It returns a contiguous tensor with that exact shape,
             dtype, and device plus whether the kernel should overwrite or
-            accumulate into its existing contents. The callback owns and
+            accumulate into its existing contents. Native BF16 destinations
+            must be 128-byte aligned. The callback owns and
             exposes that mutated destination, so WGRAD is not returned to
             autograd.
         validate_expert_ids: Whether routing publication checks every expert ID

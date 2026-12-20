@@ -2321,6 +2321,14 @@ class _Bf16Autograd(torch.autograd.Function):
                 w2_EDF=w2_EDF,
                 output_dtype=config.wgrad_dtype,
             )
+        # Both the callback and the registered accumulation path can supply
+        # views. Check both before either native WGRAD launch writes through
+        # a descriptor that assumes a 128-byte-aligned output.
+        if wgrad_destinations is not None and any(
+            dst.output is not None and dst.output.const_data_ptr() % 128
+            for dst in wgrad_destinations
+        ):
+            raise RuntimeError("BF16 WGRAD destinations require 128-byte alignment")
         wgrad_output_dtype = _resolve_wgrad_output_dtype(
             wgrad_destinations,
             wgrad_output_dtype
