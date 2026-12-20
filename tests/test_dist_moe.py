@@ -8,6 +8,7 @@
 
 import dataclasses
 import datetime
+import gc
 import tempfile
 import threading
 import types
@@ -3985,9 +3986,10 @@ class DistMoeKernelTest(unittest.TestCase):
                             rtol=0,
                             atol=0,
                         )
-                # Captured outputs retain their graphs; release them before the
-                # next policy reuses the device and mutable context registry.
+                # On PyTorch 2.14, collecting old graph executables during
+                # the next capture invalidates it. Release any cycles here.
                 del output_TD, graph_args, graphed
+                gc.collect()
                 context.close()
 
     def test_mxfp8_inference_cuda_graph_has_no_autograd_state(self) -> None:
