@@ -3626,6 +3626,25 @@ class DistMoeKernelTest(unittest.TestCase):
                 context,
             )
 
+    def test_bf16_processing_preserves_offset_weights(self) -> None:
+        """Compare exact output and input gradients for misaligned BF16 hooks and views."""
+        _init_single_rank_nccl()
+        context, inputs, _, w13_EFD, w2_EDF = self._create_case(inference=False)
+        dy_TD = torch.randn_like(inputs[0])
+        run = partial(self._compact_weight_step, context, inputs, dy_TD)
+
+        def shifted(weight: torch.Tensor) -> torch.Tensor:
+            """Put the first element two bytes after an aligned allocation."""
+            storage = weight.new_empty(weight.numel() + 1)
+            return storage[1:].view_as(weight).copy_(weight)
+
+        expected = run(w13_EFD, w2_EDF)
+        for result in (
+            run(shifted(w13_EFD), shifted(w2_EDF)),
+            run(w13_EFD, w2_EDF, weights_preprocess_fn=shifted),
+        ):
+            torch.testing.assert_close(result, expected, rtol=0, atol=0)
+
     def test_bf16_forward_only_allows_reordered_hook_sources(self) -> None:
         """Match forward output exactly when in-place accumulation is inactive."""
         _init_single_rank_nccl()

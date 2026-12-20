@@ -35,6 +35,7 @@ from ._buffers import (
     is_fake_process_group,
 )
 from ._context import (
+    _aligned_bf16_weight,
     _get_context,
     _register_context,
     _reshape_weights,
@@ -1890,6 +1891,8 @@ class _Bf16Autograd(torch.autograd.Function):
         w13_EFD, w2_EDF = _reshape_weights(w13_EFD, w2_EDF, context)
         _validate_routing_inputs(x_TD, topk_expert_ids_TK, topk_scores_TK, context)
         _validate_compute_weights(w13_EFD, w2_EDF, context, x_TD.device)
+        w13_EFD = _aligned_bf16_weight(w13_EFD)
+        w2_EDF = _aligned_bf16_weight(w2_EDF)
         if options.weights_preprocess_fn is not None:
             ctx.compact_wgrad_sources = _compact_wgrad_sources(
                 w13_source,
@@ -2301,6 +2304,8 @@ class _Bf16Autograd(torch.autograd.Function):
         w13_EFD, w2_EDF = _reshape_weights(w13_EFD, w2_EDF, context)
         if options.weights_preprocess_fn is not None:
             _validate_compute_weights(w13_EFD, w2_EDF, context, grad_output_TD.device)
+        w13_EFD = _aligned_bf16_weight(w13_EFD)
+        w2_EDF = _aligned_bf16_weight(w2_EDF)
         parameter_refs = (
             (ctx.w13_param_ref, ctx.w2_param_ref)
             if options.inplace_wgrad_accum

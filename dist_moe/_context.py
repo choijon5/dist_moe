@@ -12,6 +12,7 @@ from typing import cast, TYPE_CHECKING
 
 import torch
 import torch.distributed as dist
+from torch._subclasses.fake_tensor import is_fake
 
 if TYPE_CHECKING:
     from .api import Context
@@ -141,3 +142,23 @@ def _validate_compute_weights(
         raise ValueError("all operation tensors must reside on the same CUDA device")
     if not w13_EFD.is_contiguous() or not w2_EDF.is_contiguous():
         raise ValueError("all operation tensors must be contiguous")
+
+
+def _aligned_bf16_weight(weight_ENK: torch.Tensor) -> torch.Tensor:
+    """Provide the 16-byte base alignment and expert stride expected by TMA.
+
+    Args:
+        weight_ENK: Contiguous grouped BF16 compute weight.
+
+    Returns:
+        The input, an equivalent singleton-stride view, or an aligned copy
+        when a nonzero storage offset misaligns the first element.
+    """
+    if not is_fake(weight_ENK) and weight_ENK.const_data_ptr() % 16:
+        return weight_ENK.clone(memory_format=torch.contiguous_format)
+    if weight_ENK.size(0) == 1 and weight_ENK.stride(0) != weight_ENK.numel():
+        # PyTorch ignores singleton strides for contiguity. TMA encodes them.
+        return weight_ENK.as_strided(
+            weight_ENK.shape, (weight_ENK.numel(), weight_ENK.size(2), 1)
+        )
+    return weight_ENK
