@@ -39,14 +39,18 @@ from ._context import (
     _register_context,
     _reshape_weights,
     _unregister_context,
+    _validate_compute_weights,
+    _validate_weight_dimensions,
 )
 from ._execution import (
     _KernelAutogradContext,
+    _compact_wgrad_sources,
     _postprocess_wgrad,
     _resolve_execution_options,
     _resolve_parameter_grad_destinations,
     _resolve_wgrad_destinations,
     _resolve_wgrad_output_dtype,
+    _source_wgrad,
     _weak_parameter_ref,
     _wgrad_accumulation_destinations,
     _WgradDestination,
@@ -1826,23 +1830,7 @@ def _validate_inputs(  # noqa: C901
         topk_scores_TK,
         context,
     )
-    world_size = dist.get_world_size(context.group)
-    num_local_experts = context.config.num_experts // world_size
-    if w13_EFD.ndim != 3 or w2_EDF.ndim != 3:
-        raise ValueError("w13_EFD and w2_EDF must be three-dimensional expert weights")
-    if w13_EFD.shape[0] != num_local_experts or w2_EDF.shape[0] != num_local_experts:
-        raise ValueError(f"weights must contain {num_local_experts} local experts")
-    if w13_EFD.shape[1] != 2 * w2_EDF.shape[2]:
-        raise ValueError(
-            "w13_EFD output dimension must be twice w2_EDF's input dimension"
-        )
-    if w2_EDF.shape[2] != context.config.intermediate_dim:
-        raise ValueError(
-            "weight intermediate dimension does not match "
-            f"config.intermediate_dim={context.config.intermediate_dim}"
-        )
-    if w13_EFD.shape[2] != context.hidden_dim or w2_EDF.shape[1] != context.hidden_dim:
-        raise ValueError("weight hidden dimensions do not match the context")
+    _validate_weight_dimensions(w13_EFD, w2_EDF, context)
     tensors = (x_TD, topk_expert_ids_TK, topk_scores_TK, w13_EFD, w2_EDF)
     if any(t.device != x_TD.device for t in tensors):
         raise ValueError("all operation tensors must reside on the same CUDA device")
@@ -1940,6 +1928,16 @@ class _Bf16Autograd(torch.autograd.Function):
         _validate_inputs(
             x_TD, topk_expert_ids_TK, topk_scores_TK, w13_EFD, w2_EDF, context
         )
+        if options.weights_preprocess_fn is not None:
+            ctx.compact_wgrad_sources = _compact_wgrad_sources(
+                w13_source,
+                w2_source,
+                w13_EFD,
+                w2_EDF,
+                save_for_backward=save_for_backward,
+                has_destination=options.wgrad_destination_fn is not None,
+                postprocess=options.wgrad_postprocess_fn,
+            )
         activation_buffer = context.activation_buffer
         assert activation_buffer is not None
         context_storages = (
@@ -2279,13 +2277,16 @@ class _Bf16Autograd(torch.autograd.Function):
             Gradients matching every ``forward`` argument.
         """
         (grad_output_TD,) = grad_outputs
-        return _Bf16Autograd._backward_impl(ctx, grad_output_TD)
+        return _Bf16Autograd._backward_impl(
+            ctx, grad_output_TD, weight_grads_required=ctx.needs_input_grad[3:5]
+        )
 
     @staticmethod
     def _backward_impl(  # noqa: C901 -- preserve the backward scratch and gradient ordering
         ctx: Any,
         grad_output_TD: torch.Tensor,
         *,
+        weight_grads_required: tuple[bool, bool] = (True, True),
         wgrad_destinations: tuple[_WgradDestination, _WgradDestination] | None = None,
         wgrad_output_dtype: torch.dtype | None = None,
     ) -> tuple[Any, ...]:
@@ -2294,6 +2295,7 @@ class _Bf16Autograd(torch.autograd.Function):
         Args:
             ctx: Autograd context populated by ``forward``.
             grad_output_TD: Gradient of the local MoE output.
+            weight_grads_required: Whether autograd consumes each source gradient.
             wgrad_destinations: Optional prevalidated W13/W2 destinations.
             wgrad_output_dtype: Optional resolved WGRAD kernel output dtype.
 
@@ -2335,6 +2337,8 @@ class _Bf16Autograd(torch.autograd.Function):
         else:
             w13_EFD, w2_EDF = w13_source, w2_source
         w13_EFD, w2_EDF = _reshape_weights(w13_EFD, w2_EDF, context)
+        if options.weights_preprocess_fn is not None:
+            _validate_compute_weights(w13_EFD, w2_EDF, context, grad_output_TD.device)
         parameter_refs = (
             (ctx.w13_param_ref, ctx.w2_param_ref)
             if options.inplace_wgrad_accum
@@ -2671,20 +2675,27 @@ class _Bf16Autograd(torch.autograd.Function):
             grad_x_TKD,
             expert_ids=topk_expert_ids_TK,
         )
+        compact_sources = getattr(ctx, "compact_wgrad_sources", ())
         external_wgrad_destination = options.wgrad_destination_fn is not None
         return (
             grad_x_TD,
             None,  # topk_expert_ids_TK
             grad_topk_scores_TK,
-            (
-                None
-                if external_wgrad_destination or grad_w13_EFD is None
-                else grad_w13_EFD.view(ctx.w13_input_shape)
+            _source_wgrad(
+                "w13",
+                grad_w13_EFD,
+                ctx.w13_input_shape,
+                compact_sources=compact_sources,
+                return_to_source=weight_grads_required[0]
+                and not external_wgrad_destination,
             ),
-            (
-                None
-                if external_wgrad_destination or grad_w2_EDF is None
-                else grad_w2_EDF.view(ctx.w2_input_shape)
+            _source_wgrad(
+                "w2",
+                grad_w2_EDF,
+                ctx.w2_input_shape,
+                compact_sources=compact_sources,
+                return_to_source=weight_grads_required[1]
+                and not external_wgrad_destination,
             ),
             None,  # activation_storage
             None,  # activation_slot_id_1
@@ -4001,13 +4012,16 @@ def routed_experts(  # noqa: C901
             repeated ``-1`` padding is allowed. Callers enforce uniqueness.
         topk_scores_TK: Contiguous CUDA BF16 or FP32 expert weights with shape
             ``[T, K]``. Callers must use score zero for ``-1`` routes.
-        w13_weight: Local BF16 gate/up weight with shape
+        w13_weight: With ``weights_preprocess_fn``, the original source tensor
+            in the dtype and layout the hook accepts. See ``ExecutionOptions``
+            for gradient ownership. Otherwise a local BF16 gate/up weight with shape
             ``[E_local, 2, F, D]``, ``[E_local, 2F, D]``, or
             ``[E_local * 2F, D]``, or a prepared MXFP8/NVFP4 operand whose
             source has one of those shapes. NVFP4 requires prepared weights
             and an inference context. BF16 inference also takes a
             ``PreparedBf16Weight`` (block-major) for W13 and W2 together.
-        w2_weight: Local BF16 down weight with shape ``[E_local, D, F]`` or
+        w2_weight: With the same hook, the original down-projection source.
+            Otherwise a local BF16 down weight with shape ``[E_local, D, F]`` or
             ``[E_local * D, F]``, or a matching prepared MXFP8/NVFP4 or
             ``PreparedBf16Weight`` operand.
         context: Factory-created execution context for these static shapes.
@@ -4141,7 +4155,10 @@ def routed_experts(  # noqa: C901
         assert isinstance(w13_weight, torch.Tensor)
         assert isinstance(w2_weight, torch.Tensor)
         logical_w13_weight, logical_w2_weight = w13_weight, w2_weight
-        w13_EFD, w2_EDF = _reshape_weights(w13_weight, w2_weight, context)
+        if options.weights_preprocess_fn is None:
+            w13_EFD, w2_EDF = _reshape_weights(w13_weight, w2_weight, context)
+        else:
+            w13_EFD, w2_EDF = w13_weight, w2_weight
     if options.weights_preprocess_fn is None and not prepared:
         _validate_inputs(
             x_TD,
@@ -4176,6 +4193,17 @@ def routed_experts(  # noqa: C901
             rmsnorm_weight_D,
         )
     )
+    # In-place accumulation views a parameter gradient in compute order.
+    # A materializer cannot repair a transposed source for that update.
+    if (
+        save_for_backward
+        and options.inplace_wgrad_accum
+        and options.weights_preprocess_fn is not None
+        and (not w13_EFD.is_contiguous() or not w2_EDF.is_contiguous())
+    ):
+        raise ValueError(
+            "in-place WGRAD accumulation requires contiguous source weights"
+        )
     if context.config.block_scaled is not None:
         # Importing registers the separate dispatcher schema without adding
         # low-precision compiler dependencies to BF16-only processes.
