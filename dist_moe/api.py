@@ -1687,7 +1687,9 @@ def _create_comm_buffers(
     elif copy_routes and config.inference:
         from ._helion.blockscaled import supports_peer_routes
 
-        copy_routes = _agree_peer_routes(group, supports_peer_routes())
+        copy_routes = _agree_peer_routes(
+            group, supports_peer_routes(config.block_scaled.format)
+        )
     buffers = _CommunicationBuffers.create(
         copy_peer_routes=copy_routes,
         copy_bf16=copy_routes and config.inference and config.block_scaled is None,

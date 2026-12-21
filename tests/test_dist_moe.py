@@ -8432,9 +8432,16 @@ class DistMoeTwoRankTest(unittest.TestCase):
         )
         try:
             if backend == "helion" and block_scaled is not None and inference:
-                from helion.dist_moe.kernels import helion_mxfp8_batched
+                from helion.dist_moe.kernels import (
+                    helion_mxfp8_batched,
+                    helion_nvfp4_wire,
+                )
 
-                publisher = helion_mxfp8_batched._quant_mx_route_words
+                publisher = (
+                    helion_nvfp4_wire._quant_nv_routes_into_wire
+                    if block_scaled.format is dist_moe.BlockScaledFormat.NVFP4
+                    else helion_mxfp8_batched._quant_mx_route_words
+                )
                 eligible = (
                     config.max_num_local_input_tokens * top_k <= 256
                     and "peer_header" in publisher.signature.parameters

@@ -16,6 +16,7 @@ import torch.distributed as dist
 import triton
 from helion.dist_moe.kernels import (
     helion_mxfp8_batched,
+    helion_nvfp4_wire,
     helion_routing_block,
     helion_routing_checked,
     helion_routing_chunks,
@@ -83,12 +84,14 @@ def validate(config: Config, world: int, device: torch.device) -> None:
         raise ValueError("Helion block-scaled expert slabs must fit int32 indexing")
 
 
-def supports_peer_routes() -> bool:
+def supports_peer_routes(input_format: BlockScaledFormat) -> bool:
     """Return whether this Helion publisher accepts peer routing outputs."""
-    return (
-        "peer_routing"
-        in helion_mxfp8_batched._quant_mx_route_words.signature.parameters
+    publisher = (
+        helion_nvfp4_wire._quant_nv_routes_into_wire
+        if input_format == BlockScaledFormat.NVFP4
+        else helion_mxfp8_batched._quant_mx_route_words
     )
+    return "peer_routing" in publisher.signature.parameters
 
 
 def block_lanes(world: int, tokens: int, topk: int, experts: int) -> int:

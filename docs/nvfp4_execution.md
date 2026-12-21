@@ -225,7 +225,12 @@ and expert global-scale factors during FP32 accumulation. The row remains in
 the producing rank's symmetric allocation; it is not copied into a second
 peer-owned BF16 tensor.
 
-With `backend="helion"`, W13 reads packed values, blocked scales and row
+With `backend="helion"` on two real ranks with up to 256 slots each, the input
+quantizer can publish [routing IDs to both ranks](bf16_execution.md#helion-expert-kernels).
+If the installed Helion publisher lacks peer outputs, the router reads
+the peer's original table.
+
+W13 reads packed values, blocked scales and row
 inverses arranged by local expert. The checked two-rank route fills those
 fields directly for 256-row expert slabs with up to 256 slots per source.
 It also fills 128-row slabs when each source has at most 32 slots and

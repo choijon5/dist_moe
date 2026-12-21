@@ -33,6 +33,7 @@ def publish(
     ids_TK: torch.Tensor,
     routing_TK: torch.Tensor,
     token_count_1: torch.Tensor,
+    peer_routes: tuple[torch.Tensor, torch.Tensor] | None = None,
 ) -> None:
     """Publish packed input, group scales, row inverse, IDs and token count together."""
     tokens, hidden = x_TD.shape
@@ -54,6 +55,7 @@ def publish(
         routing_TK,
         token_count_1,
         _lane_groups(tokens),
+        *(peer_routes or ()),
     )
 
 
