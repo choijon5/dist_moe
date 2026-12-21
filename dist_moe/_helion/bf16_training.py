@@ -102,10 +102,10 @@ def training_routes(
     offsets_E1 = gather_ptrs_M.new_empty(local_experts + 1)
     row_bytes = x_TD.size(1) * x_TD.element_size()
     buffers = context.buffers
-    _check_bounded_bf16_routes(buffers.routing, tokens, topk, local_experts, capacity)
+    _check_bounded_bf16_routes(buffers, tokens, topk, local_experts, capacity)
     _launch(
         helion_routing_checked.checked_peer_pack_routes,
-        buffers.routing.buffer_ptrs_tensor,
+        buffers.routing_ptrs,
         buffers.dispatch.buffer_ptrs_tensor,
         buffers.combine.buffer_ptrs_tensor,
         counts_E,

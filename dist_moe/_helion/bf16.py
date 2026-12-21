@@ -52,6 +52,15 @@ def validate_device(device: torch.device) -> None:
         raise ValueError("Helion BF16 grouped projections require SM100 or SM103")
 
 
+def packed_block(world: int, slots: int, experts: int) -> int:
+    """Return the block width if the counts fit the 63-bit prefix, else zero."""
+    block = 1 << (world * slots - 1).bit_length()
+    local = experts // world
+    if world > 8 or experts > 32 or local > 8 or block > 1024:
+        return 0
+    return block if block.bit_length() * local <= 63 else 0
+
+
 def _route(
     context: Context, x_TD: torch.Tensor, ids_TK: torch.Tensor, local_experts: int
 ) -> tuple[
@@ -65,17 +74,9 @@ def _route(
     assert context.memory_plan is not None
     limit = context.memory_plan.total_scratch_capacity_rows
     lanes = world * tokens * topk
-    block = 1 << (lanes - 1).bit_length()
-    bits = block.bit_length()
-    # This CTA scans a packed 63-bit word of local expert counts. A wider
-    # layout uses the regular routing path before the Helion projections.
-    if (
-        world <= 8
-        and experts <= 32
-        and local_experts <= 8
-        and lanes <= 1024
-        and bits * local_experts <= 63
-    ):
+    block = packed_block(world, tokens * topk, experts)
+    if block:
+        bits = block.bit_length()
         capacity = routing_capacity(context, ids_TK)
         sizes_E = x_TD.new_empty(local_experts, dtype=torch.int32)
         gather_ptrs_M = x_TD.new_empty(capacity, dtype=torch.int64)
@@ -87,7 +88,7 @@ def _route(
         )
         peer_words_W = None
         peer_address_1 = context._helion_activation_address_1
-        if world == 2 and peer_address_1 is not None:
+        if world == 2 and peer_address_1 is not None and buffers.peer_input_TD is None:
             assert context.activation_buffer is not None
             arena = context.activation_buffer.buffer
             reserved = context.memory_plan.inference_operand_bytes
@@ -135,8 +136,8 @@ def _route(
                     else (peer_words_W.numel() + block - 1) // block
                 )
             _checked_direct_expert_rows[(1 + copies,)](
-                buffers.routing.buffer_ptrs_tensor,
-                buffers.dispatch.buffer_ptrs_tensor,
+                buffers.routing_ptrs,
+                buffers.dispatch_ptrs,
                 buffers.combine.buffer_ptrs_tensor,
                 sizes_E,
                 received_R,
@@ -169,12 +170,10 @@ def _route(
                 COPY_SLOTS=copy_slots,
             )
             return routing, offsets_E1, placement, sorted_RD
-        _check_bounded_bf16_routes(
-            buffers.routing, tokens, topk, local_experts, capacity
-        )
+        _check_bounded_bf16_routes(buffers, tokens, topk, local_experts, capacity)
         launch(
             bf16_peer_offsets_checked,
-            buffers.routing.buffer_ptrs_tensor,
+            buffers.routing_ptrs,
             buffers.dispatch.buffer_ptrs_tensor,
             buffers.combine.buffer_ptrs_tensor,
             sizes_E,

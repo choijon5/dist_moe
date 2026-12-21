@@ -8099,9 +8099,9 @@ class DistMoeTwoRankTest(unittest.TestCase):
     def test_helion_bf16_inference_exercises_peer_paths(self) -> None:
         """Check Helion's BF16 peer route against the eager reference on two ranks.
 
-        Compare peer-copy, sorted fan-out and wider expert counts to the dense
-        oracle within BF16 tolerance. Check each short W2 destination and
-        its owning expert row against the IDs supplied by both ranks.
+        Check both copies of the token count, IDs and BF16 input, the
+        direct gather, sorted fan-out and larger-context fallback. Compare
+        dense answers within BF16 tolerance and W2 destinations exactly.
         """
         from dist_moe._helion import bf16, bf16_routing
 
@@ -8114,11 +8114,14 @@ class DistMoeTwoRankTest(unittest.TestCase):
             _observe_calls(bf16, "launch") as launches,
             _observe_calls(bf16, "expert_rows") as experts,
         ):
-            run(activation="situ_glu", padding_rank=1)
+            # Size the context above the mirrored route range. A smaller
+            # call must keep using its original bounded arena copy.
+            run(activation="situ_glu", padding_rank=1, max_num_tokens=129)
             experts.assert_called_once()
             direct.assert_called_once()
             peer_words = direct.call_args.kwargs["peer_words"]
             context, x = experts.call_args.args[:2]
+            self.assertIsNone(context.buffers.peer_input_TD)
             self.assertEqual(peer_words.nbytes, x.nbytes)
             self.assertEqual(
                 peer_words.data_ptr(), context._helion_activation_address_1.item()
@@ -8129,15 +8132,35 @@ class DistMoeTwoRankTest(unittest.TestCase):
                 projections[0].args[1].data_ptr(), projections[1].args[1].data_ptr()
             )
 
+            # All 256 slots fit the two local tables. This path gathers
+            # through the new addresses without first sorting or staging rows.
+            direct.reset_mock()
+            run(activation="situ_glu")
+            direct.assert_called_once()
+            context, x_TD, ids_TK = experts.call_args.args[:3]
+            self.assertIsNone(direct.call_args.kwargs["sorted_words"])
+            self.assertIsNone(direct.call_args.kwargs["peer_words"])
+            self.assertIs(direct.call_args.args[1], context.buffers.dispatch_ptrs)
+            self.assertTrue(torch.equal(context.buffers.peer_input_TD, x_TD))
+
             # Two experts on the same rank receive the same token in this input.
             # Its sorted rows feed W13 directly and reuse the gather buffer for W2.
             direct.reset_mock()
             launches.reset_mock()
             run(
                 num_tokens=8,
+                max_num_tokens=16,
                 skewed_routing=True,
                 device_scratch_capacity_factor=2.0,
             )
+            context, x_TD, ids_TK = experts.call_args.args[:3]
+            buffers = context.buffers
+            count_1, peer_ids_TK = buffers.peer_routes(ids_TK)
+            self.assertEqual(count_1.item(), x_TD.size(0))
+            self.assertTrue(torch.equal(peer_ids_TK, ids_TK.short()))
+            self.assertTrue(torch.equal(buffers.peer_input_TD[: x_TD.size(0)], x_TD))
+            self.assertIs(direct.call_args.args[0], buffers.routing_ptrs)
+            self.assertIs(direct.call_args.args[1], buffers.dispatch_ptrs)
             direct.assert_called_once()
             copy = direct.call_args.kwargs
             self.assertEqual(copy["COPY_SLOTS"], 2)
@@ -8214,6 +8237,9 @@ class DistMoeTwoRankTest(unittest.TestCase):
                 run(num_experts=16)
             fallback.assert_called_once()
             direct.assert_not_called()
+            buffers = experts.call_args.args[0].buffers
+            self.assertIsNone(buffers.peer_input_TD)
+            self.assertIs(buffers.routing_ptrs, buffers.routing.buffer_ptrs_tensor)
             self.assertIn(
                 "expert_offsets",
                 [call.args[0].fn.__name__ for call in launches.call_args_list],
@@ -8279,6 +8305,7 @@ class DistMoeTwoRankTest(unittest.TestCase):
 
         An inactive peer exercises masked gathers and repeated context use.
         The second configuration checks FP32 parameter accumulation and identity.
+        A non-power-of-two count exercises training's wider packed routing range.
         """
         from dist_moe._helion import bf16_training
         from dist_moe.kernels import grouped_gemm
@@ -8323,6 +8350,20 @@ class DistMoeTwoRankTest(unittest.TestCase):
             self.assertTrue(
                 any(call.kwargs["output_accum"] for call in wgrad.call_args_list)
             )
+
+        # Eight seven-bit fields fit. The inference block rounds 96 slots
+        # up to 128 and would need eight bits per expert.
+        with _observe_calls(bf16_training, "training_routes") as routed:
+            self._run_two_rank_numerics(
+                None,
+                backend="helion",
+                num_tokens=24,
+                num_experts=16,
+                hidden_dim=256,
+                intermediate_dim=256,
+            )
+            context, _, ids_TK = routed.call_args.args[:3]
+            self.assertIsNotNone(context.buffers.peer_routes(ids_TK))
 
     @_requires_helion(2)
     @partial(with_comms, conditional_capture=True)

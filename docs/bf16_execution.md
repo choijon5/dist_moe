@@ -126,11 +126,24 @@ packaged Helion kernels. Both backends use the public peer barriers,
 postprocessing and top-k reduction. The [memory planner](memory_planner.md)
 describes private CUDA temporaries and the context-owned arena.
 
-In BF16 inference, the two-rank router checks both published token counts
-and the receive capacity. For short top-k lists it places the input directly
-in expert order, sharing a token load across its local experts. For larger
-bounded routes it copies the remote rows into the context’s reserved scratch
-while it builds the peer pointer tables.
+On two real ranks, Helion can reserve a second routing table for BF16.
+Each rank must have at most eight local experts and at most 256 slots
+(`max_num_local_input_tokens * top_k`). The packed router must also fit
+all local expert counts into a 63-bit word. Training sizes these counts
+for the total slot limit across both ranks. Inference first rounds that
+limit up to a power of two.
+
+During input publication each rank writes its token count and expert IDs
+both locally and into its peer's second table. After the dispatch barrier,
+the router can check both headers and the receive capacity locally. The
+context capacity determines the layout even if the input size varies.
+
+BF16 inference with this layout and `top_k >= 2` also sends input rows to
+the second region of the peer's dispatch buffer. Training keeps that space
+for input gradients. For short top-k lists the router places the input
+directly in expert order, sharing a token load across its local experts.
+Larger bounded routes can copy remote rows into reserved scratch while
+building the peer pointer tables.
 The short W13 projection owns its result, so its gather buffer can hold the
 gate output for W2 when the dimensions fit. For a 256-wide input and gate
 on a compact two-rank route with signed 32-bit row indices, the router

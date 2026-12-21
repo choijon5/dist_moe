@@ -34,19 +34,20 @@ from .kernels.triton.dist_dispatch_routing_kernel import (
 
 
 def _check_bounded_bf16_routes(
-    routing_buffer: SymmetricMemoryBuffer,
+    buffers: _CommunicationBuffers,
     tokens: int,
     topk: int,
     local_experts: int,
     capacity: int,
 ) -> None:
     """Reject invalid peer headers and over-capacity traffic before writing pointer tables."""
+    routing_buffer = buffers.routing
     world = routing_buffer.group.size()
     slots = world * tokens * topk
     check_capacity = slots > capacity
     if world > 1 or check_capacity:
         _triton_check_bounded_bf16_routes[(1,)](
-            routing_buffer.buffer_ptrs_tensor,
+            buffers.routing_ptrs,
             routing_buffer.hdl.rank,
             world,
             tokens,

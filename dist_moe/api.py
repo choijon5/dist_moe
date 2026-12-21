@@ -1650,7 +1650,28 @@ def _create_comm_buffers(
     Returns:
         Communication buffers with the configured token capacity.
     """
+    # Use context capacity even if the token counts of a call disagree.
+    slots = config.max_num_local_input_tokens * config.top_k
+    copy_routes = (
+        config.backend == "helion"
+        and group.size() == 2
+        and not emulate_peer_buffers
+        and slots <= 256
+    )
+    if copy_routes and config.block_scaled is None:
+        # Only the packed routers read the local copies. Their count
+        # fields cover a whole block in inference and live slots in training.
+        if config.inference:
+            from ._helion.bf16 import packed_block
+
+            copy_routes = packed_block(2, slots, config.num_experts) != 0
+        else:
+            from ._helion.bf16_training import uses_packed_routes
+
+            copy_routes = uses_packed_routes(2, slots, config.num_experts // 2)
     buffers = _CommunicationBuffers.create(
+        copy_peer_routes=copy_routes,
+        copy_bf16=copy_routes and config.inference and config.block_scaled is None,
         max_num_local_input_tokens=config.max_num_local_input_tokens,
         hidden_dim=config.hidden_dim,
         top_k=config.top_k,
@@ -2080,6 +2101,8 @@ class _Bf16Autograd(torch.autograd.Function):
                 routing_token_count_1=routing_token_count_1,
                 num_experts=config.num_experts,
                 validate_expert_ids=options.validate_expert_ids,
+                peer_routes=buffers.peer_routes(topk_expert_ids_TK),
+                peer_input_TD=buffers.peer_input_TD,
             )
             _ep_barrier(buffers.dispatch)
 

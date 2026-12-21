@@ -552,17 +552,38 @@ class _CommunicationBuffers:
     Args:
         routing: Symmetric int16 storage containing a fixed routing header
             followed by ``[max_num_local_input_tokens, top_k]`` expert-ID
-            capacity.
+            capacity. A two-rank context can reserve a second aligned
+            header and ID table for the other publisher.
         dispatch: Symmetric BF16 source-activation and DGRAD storage with
             capacity ``[max_num_local_input_tokens, top_k, hidden_dim]``.
         combine: Symmetric BF16 route-output and route-gradient storage with
             the same ``[max_num_local_input_tokens, top_k, hidden_dim]``
             capacity.
+        routing_ptrs: Rank-ordered addresses for reading published routing tables.
+        _peer_routes: Optional peer token-count and expert-ID destinations.
+        dispatch_ptrs: Source addresses indexed by rank for BF16 inference.
+        peer_input_TD: Optional peer window for the BF16 input rows.
     """
 
     routing: SymmetricMemoryBuffer
     dispatch: SymmetricMemoryBuffer
     combine: SymmetricMemoryBuffer
+    routing_ptrs: torch.Tensor
+    dispatch_ptrs: torch.Tensor
+    peer_input_TD: torch.Tensor | None
+    _peer_routes: tuple[torch.Tensor, torch.Tensor] | None
+
+    def peer_routes(
+        self, ids_TK: torch.Tensor
+    ) -> tuple[torch.Tensor, torch.Tensor] | None:
+        """Return the optional peer header and this call's ID prefix."""
+        if self._peer_routes is None:
+            return None
+        count_1, table_TK = self._peer_routes
+        peer_ids_TK = table_TK[: ids_TK.size(0)]
+        if peer_ids_TK.shape != ids_TK.shape:
+            raise ValueError("Expert IDs exceed peer routing capacity")
+        return count_1, peer_ids_TK
 
     def __init__(self) -> None:
         """Reject construction outside the collective buffer factory.
@@ -580,6 +601,8 @@ class _CommunicationBuffers:
         routing: SymmetricMemoryBuffer,
         dispatch: SymmetricMemoryBuffer,
         combine: SymmetricMemoryBuffer,
+        peer_offset: int = 0,
+        copy_bf16: bool = False,
     ) -> _CommunicationBuffers:
         """Construct a validated collection from factory-created buffers.
 
@@ -587,6 +610,8 @@ class _CommunicationBuffers:
             routing: Initialized routing-ID symmetric buffer.
             dispatch: Initialized dispatch symmetric buffer.
             combine: Initialized combine symmetric buffer.
+            peer_offset: Offset in int16 elements of a second routing table, or zero.
+            copy_bf16: Whether the dispatch buffer holds a peer input copy.
 
         Returns:
             A buffer owner whose three allocations share one EP group.
@@ -595,6 +620,51 @@ class _CommunicationBuffers:
         object.__setattr__(buffers, "routing", routing)
         object.__setattr__(buffers, "dispatch", dispatch)
         object.__setattr__(buffers, "combine", combine)
+        pointers = routing.buffer_ptrs_tensor
+        dispatch_ptrs = dispatch.buffer_ptrs_tensor
+        peer_routes = None
+        peer_input_TD = None
+        if peer_offset:
+            # Each rank publishes to its own first table and the other rank's
+            # second table. After the dispatch barrier both reads are local.
+            rank = routing.hdl.rank
+            peer = 1 - rank
+
+            def local_pointers(
+                buffer: SymmetricMemoryBuffer, offset: int
+            ) -> torch.Tensor:
+                """Index the two local regions by source rank after publication."""
+                base = buffer.local().data_ptr()
+                local = [base, base]
+                local[peer] += offset * buffer.dtype.itemsize
+                return torch.tensor(
+                    local, dtype=torch.int64, device=buffer.allocation.device
+                )
+
+            pointers = local_pointers(routing, peer_offset)
+            tokens, topk, hidden = dispatch.shape
+            if copy_bf16 and topk >= 2:
+                # BF16 dispatch reserves topk rows per token. Inference uses
+                # only the first tokens*hidden elements and has no DGRAD.
+                offset = tokens * hidden
+                peer_input_TD = dispatch.view(
+                    peer, (tokens, hidden), torch.bfloat16, storage_offset=offset
+                )
+                dispatch_ptrs = local_pointers(dispatch, offset)
+            count_1 = routing.view(
+                peer, (1,), torch.int32, storage_offset=peer_offset // 2
+            )
+            ids_TK = routing.view(
+                peer,
+                dispatch.shape[:2],
+                torch.int16,
+                storage_offset=peer_offset + _ROUTING_HEADER_INT16_ELEMENTS,
+            )
+            peer_routes = count_1, ids_TK
+        object.__setattr__(buffers, "dispatch_ptrs", dispatch_ptrs)
+        object.__setattr__(buffers, "peer_input_TD", peer_input_TD)
+        object.__setattr__(buffers, "routing_ptrs", pointers)
+        object.__setattr__(buffers, "_peer_routes", peer_routes)
         return buffers
 
     @classmethod
@@ -608,6 +678,8 @@ class _CommunicationBuffers:
         device: torch.device,
         emulate_peer_buffers: bool | None = None,
         separate_payload: bool = False,
+        copy_peer_routes: bool = False,
+        copy_bf16: bool = False,
     ) -> _CommunicationBuffers:
         """Create all communication buffers required by distributed MoE.
 
@@ -623,6 +695,8 @@ class _CommunicationBuffers:
                 distributed communication or numerics. ``None`` detects
                 PyTorch's built-in FakePG.
             separate_payload: Give views a distinct base from the allocation.
+            copy_peer_routes: Publish each short route table on both ranks.
+            copy_bf16: Also publish the BF16 inference input to both ranks.
 
         Returns:
             Routing, dispatch, and combine symmetric-memory buffers.
@@ -636,18 +710,23 @@ class _CommunicationBuffers:
             emulate_peer_buffers=emulate_peer_buffers,
             separate_payload=separate_payload,
         )
-        routing = create(
-            (_ROUTING_HEADER_INT16_ELEMENTS + max_num_local_input_tokens * top_k,),
-            torch.int16,
-        )
-        # Every invocation publishes its actual T before the EP barrier. Zero
-        # is an invalid-call sentinel if a future path omits publication.
+        size = _ROUTING_HEADER_INT16_ELEMENTS + max_num_local_input_tokens * top_k
+        peer_offset = 0
+        if copy_peer_routes and not emulate_peer_buffers and group.size() == 2:
+            # Give the second header the same alignment as the first.
+            alignment = _ROUTING_HEADER_INT16_ELEMENTS
+            peer_offset = (size + alignment - 1) // alignment * alignment
+        routing = create((size + peer_offset,), torch.int16)
+        # The owner initializes its header. Each peer copy is written by
+        # its sender before the first dispatch barrier.
         _routing_token_count_view(routing, routing.hdl.rank).zero_()
         shape = (max_num_local_input_tokens, top_k, hidden_dim)
         return cls._from_buffers(
             routing=routing,
             dispatch=create(shape, torch.bfloat16),
             combine=create(shape, torch.bfloat16),
+            peer_offset=peer_offset,
+            copy_bf16=copy_bf16,
         )
 
 
