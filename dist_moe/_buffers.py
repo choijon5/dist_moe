@@ -274,6 +274,21 @@ def _store_min_vote(group: dist.ProcessGroup, key: str, vote: int) -> int:
     return min(votes)
 
 
+def _agree_peer_routes(group: dist.ProcessGroup, supported: bool) -> bool:
+    """Check both publishers before sizing the symmetric routing allocation.
+
+    Args:
+        group: The two real ranks creating this context in collective order.
+        supported: Whether this rank's quantizer can publish to its peer.
+
+    Returns:
+        True only when both publishers support the extra outputs.
+    """
+    store = c10d._get_process_group_store(group)
+    sequence = store.add(f"dist_moe_routes/sequence/{dist.get_rank(group)}", 1)
+    return bool(_store_min_vote(group, f"dist_moe_routes/{sequence}", int(supported)))
+
+
 def initialize_multimem_barrier_workspace(
     group: dist.ProcessGroup,
     device: torch.device,

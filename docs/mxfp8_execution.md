@@ -78,6 +78,12 @@ identity with normal FP32 rounding, not bitwise independent-sigmoid parity.
 it controls the independent sigmoid only for other gate bounds. Plain and
 clamped SwiGLU retain their existing sigmoid precision policy.
 
+With `backend="helion"` and up to 256 route slots per rank, two real peers can use the
+[local copies of both routing tables](bf16_execution.md#helion-expert-kernels).
+Training publishes them with the dispatch copy. Inference publishes them
+with input quantization when the installed Helion publisher accepts peer
+outputs. Earlier versions read the peer's original table.
+
 For short Helion inference on two real ranks, the checked router can also
 place E4M3 input rows and their E8M0 scale atoms directly into the expert
 slab. Each rank can publish up to 32 token/expert slots on this path. Rows

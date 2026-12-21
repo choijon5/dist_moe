@@ -15,6 +15,7 @@ import torch
 import torch.distributed as dist
 import triton
 from helion.dist_moe.kernels import (
+    helion_mxfp8_batched,
     helion_routing_block,
     helion_routing_checked,
     helion_routing_chunks,
@@ -79,6 +80,14 @@ def validate(config: Config, world: int, device: torch.device) -> None:
         >= 2**31
     ):
         raise ValueError("Helion block-scaled expert slabs must fit int32 indexing")
+
+
+def supports_peer_routes() -> bool:
+    """Return whether this Helion publisher accepts peer routing outputs."""
+    return (
+        "peer_routing"
+        in helion_mxfp8_batched._quant_mx_route_words.signature.parameters
+    )
 
 
 def block_lanes(world: int, tokens: int, topk: int, experts: int) -> int:
@@ -168,7 +177,7 @@ def route(
         # A capacity proof covers equal-sized peers only. Verify their headers
         # before even the first private snapshot or shared placement write.
         _trap_if_peer_token_counts_differ[(1,)](
-            buffers.routing.buffer_ptrs_tensor,
+            buffers.routing_ptrs,
             tokens,
             world,
             triton.next_power_of_2(world),
@@ -206,7 +215,7 @@ def route(
                 words, tile_words
             )
         _checked_direct_expert_rows[(programs,)](
-            buffers.routing.buffer_ptrs_tensor,
+            buffers.routing_ptrs,
             wire,
             combine,
             counts,
@@ -239,7 +248,7 @@ def route(
     elif lanes:
         if check_capacity:
             _triton_check_bounded_routes[(1,)](
-                buffers.routing.buffer_ptrs_tensor,
+                buffers.routing_ptrs,
                 rank,
                 world,
                 tokens,
@@ -261,7 +270,7 @@ def route(
             at = fwd.new_full((1,), peer_copy.data_ptr())
         launch(
             helion_routing_block.place_block_routes,
-            buffers.routing.buffer_ptrs_tensor,
+            buffers.routing_ptrs,
             wire,
             combine,
             counts,
@@ -303,7 +312,7 @@ def route(
         else:
             seen_RS, totals_CE, valid_R = launch(
                 helion_routing_chunks.snapshot_chunks,
-                buffers.routing.buffer_ptrs_tensor,
+                buffers.routing_ptrs,
                 tokens,
                 topk,
                 world * experts,
@@ -435,7 +444,8 @@ def inference_rows(
         routing_token_count_1=header,
         device=x_TD.device,
     )
-    targets = (wire, routing, header)
+    peer_routes = buffers.peer_routes(ids_TK)
+    targets = (wire, routing, header, *(peer_routes or ()))
     if any(
         _views_overlap(out, other)
         for i, out in enumerate(targets)
@@ -467,6 +477,7 @@ def inference_rows(
         _read_only_kernel_input(ids_TK),
         routing,
         header,
+        peer_routes,
     )
     _ep_barrier(buffers.dispatch)
     routes = route(

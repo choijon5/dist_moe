@@ -27,6 +27,7 @@ from torch.profiler import record_function
 from torch.utils._python_dispatch import _get_current_dispatch_mode
 
 from ._buffers import (
+    _agree_peer_routes,
     _CommunicationBuffers,
     _initialize_fake_peer_scatter_output,
     _routing_ids_view,
@@ -1684,6 +1685,10 @@ def _create_comm_buffers(
             from ._helion.bf16_training import uses_packed_routes
 
             copy_routes = uses_packed_routes(2, slots, config.num_experts // 2)
+    elif copy_routes and config.inference:
+        from ._helion.blockscaled import supports_peer_routes
+
+        copy_routes = _agree_peer_routes(group, supports_peer_routes())
     buffers = _CommunicationBuffers.create(
         copy_peer_routes=copy_routes,
         copy_bf16=copy_routes and config.inference and config.block_scaled is None,

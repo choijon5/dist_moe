@@ -1653,6 +1653,7 @@ class _BlockScaledAutograd(torch.autograd.Function):
                     expert_ids=topk_expert_ids_TK,
                     routing=local_routing_buffer,
                     routing_token_count_1=routing_token_count_1,
+                    peer_routes=comm_buffer.peer_routes(topk_expert_ids_TK),
                     num_experts=num_experts,
                     validate_expert_ids=validate_expert_ids,
                 )
@@ -1672,6 +1673,7 @@ class _BlockScaledAutograd(torch.autograd.Function):
                     expert_ids=topk_expert_ids_TK,
                     routing=local_routing_buffer,
                     routing_token_count_1=routing_token_count_1,
+                    peer_routes=comm_buffer.peer_routes(topk_expert_ids_TK),
                     num_experts=num_experts,
                     validate_expert_ids=validate_expert_ids,
                 )

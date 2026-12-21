@@ -124,6 +124,7 @@ def publish(
     ids_TK: torch.Tensor,
     routing_TK: torch.Tensor,
     token_count_1: torch.Tensor,
+    peer_routes: tuple[torch.Tensor, torch.Tensor] | None = None,
 ) -> None:
     """Publish E4M3 payload, natural E8M0 row scales, routed IDs and token count."""
     dim = x_TD.size(1)
@@ -135,6 +136,7 @@ def publish(
         ids_TK,
         routing_TK,
         token_count_1,
+        *(peer_routes or ()),
     )
 
 

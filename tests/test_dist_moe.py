@@ -8349,6 +8349,15 @@ class DistMoeTwoRankTest(unittest.TestCase):
             device=device,
         )
         try:
+            if backend == "helion" and block_scaled is not None and inference:
+                from helion.dist_moe.kernels import helion_mxfp8_batched
+
+                publisher = helion_mxfp8_batched._quant_mx_route_words
+                eligible = (
+                    config.max_num_local_input_tokens * top_k <= 256
+                    and "peer_header" in publisher.signature.parameters
+                )
+                self.assertEqual(context.buffers.peer_routes(ids) is not None, eligible)
             call_w13 = w13.view(-1, hidden_dim) if flattened_weights else w13
             call_w2 = w2.view(-1, intermediate_dim) if flattened_weights else w2
             if prepared_weights:
@@ -9362,6 +9371,39 @@ class DistMoeTwoRankTest(unittest.TestCase):
                     accumulate_execution=True,
                     parameter_grad_dtype=grad_dtype,
                 )
+
+    @_requires_helion(2, block_scaled=True)
+    @with_comms
+    def test_peer_routes_require_both_publishers(self) -> None:
+        """A mixed pair must allocate the single-table layout on both ranks."""
+        from dist_moe._helion import blockscaled
+        from dist_moe.api import _create_comm_buffers
+
+        config = dist_moe.Config(
+            max_moe_layers_per_activation_slot=1,
+            max_num_local_input_tokens=8,
+            hidden_dim=256,
+            intermediate_dim=256,
+            top_k=2,
+            num_experts=4,
+            inference=True,
+            backend="helion",
+            block_scaled=dist_moe.BlockScaledConfig(),
+        )
+        with mock.patch.object(
+            blockscaled, "supports_peer_routes", return_value=dist.get_rank() == 0
+        ) as supported:
+            buffers = _create_comm_buffers(
+                config=config,
+                group=dist.group.WORLD,
+                device=torch.device("cuda", torch.cuda.current_device()),
+                emulate_peer_buffers=False,
+            )
+        supported.assert_called_once()
+        self.assertIs(buffers.routing_ptrs, buffers.routing.buffer_ptrs_tensor)
+        self.assertEqual(
+            buffers.routing.local().numel(), _ROUTING_HEADER_SIZE_BYTES // 2 + 16
+        )
 
     @_requires_helion(2, block_scaled=True)
     @with_comms
